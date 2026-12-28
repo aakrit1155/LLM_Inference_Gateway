@@ -82,6 +82,12 @@ python3.15 --version
 docker ps --format 'table {{.Names}}\t{{.Ports}}\t{{.Status}}'
 ```
 
+If you do not already have Redis 7 running on port `6379`, start it first (native mode requires it; `redis-test` on port `6380` is for integration tests only):
+
+```bash
+docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7.4.2-alpine
+```
+
 Create and activate a virtual environment (if you don't already have one):
 
 ```bash
@@ -108,7 +114,7 @@ python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --w
 
 ## Docker Compose & Grafana
 
-The optional Compose stack starts `redis`, `gateway`, `prometheus`, and `grafana` on loopback-only host ports (`8000`, `9090`, `3000`) while keeping Redis internal and leaving your existing dev Redis untouched.
+The optional Compose stack starts its own internal `redis:7.4.2-alpine`, `gateway`, `prometheus`, and `grafana` on loopback-only host ports (`8000`, `9090`, `3000`)—you do **not** need to start Redis manually when using Compose, and any existing host Redis container is left untouched.
 
 Stop any native Uvicorn on port `8000` first, then run:
 

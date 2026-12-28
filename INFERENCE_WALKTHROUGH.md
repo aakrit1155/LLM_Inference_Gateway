@@ -24,9 +24,9 @@ export GATEWAY_API_KEYS='{"app_a":{"api_key":"replace-key-a","allow_high_priorit
 
 ---
 
-## 2. Option A — Run With Docker Compose (Includes Live Dashboards)
+## 2. Option A — Run With Docker Compose (Includes Redis & Live Dashboards)
 
-Stop any native Uvicorn running on port `8000` first, then run from the repository root:
+Compose starts its own internal `redis:7.4.2-alpine` automatically (you do **not** need to start Redis manually). Stop any native Uvicorn running on port `8000` first, then run from the repository root:
 
 ```bash
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -60,7 +60,15 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 ---
 
-## 3. Option B — Run Natively (Uses Existing Redis on `6379`)
+## 3. Option B — Run Natively (Requires Redis on Port `6379`)
+
+Native mode requires Redis 7 listening on `127.0.0.1:6379` (`redis-test` on port `6380` is for integration tests only). If Redis is not already running, start it first:
+
+```bash
+docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7.4.2-alpine
+```
+
+Then set up the environment and start the gateway:
 
 ```bash
 python3.15 -m venv .venv
