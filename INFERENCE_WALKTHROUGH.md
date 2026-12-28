@@ -6,10 +6,9 @@ This guide explains how to start the LLM Inference Gateway, configure environmen
 
 ## 1. Environment Variables & `.dummyev`
 
-See [.dummyev](.dummyev) for a complete list of every placeholder variable (no real secrets). Copy it or export only what you need in your shell:
+See [.dummyev](.dummyev) for a complete list of every placeholder variable (no real secrets). From the repository root, copy it or export only what you need in your shell:
 
 ```bash
-cd /home/aakri/projects/LLM_Gateway/LLM_Inference_Gateway
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export REDIS_URL='redis://127.0.0.1:6379/0'
 export REDIS_KEY_PREFIX='llm_gw:dev'
@@ -27,10 +26,9 @@ export GATEWAY_API_KEYS='{"app_a":{"api_key":"replace-key-a","allow_high_priorit
 
 ## 2. Option A — Run With Docker Compose (Includes Live Dashboards)
 
-Stop any native Uvicorn running on port `8000` first, then run:
+Stop any native Uvicorn running on port `8000` first, then run from the repository root:
 
 ```bash
-cd /home/aakri/projects/LLM_Gateway/LLM_Inference_Gateway
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 read -rsp 'Grafana admin password: ' GF_SECURITY_ADMIN_PASSWORD && echo && export GF_SECURITY_ADMIN_PASSWORD
 
@@ -62,11 +60,13 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 ---
 
-## 3. Option B — Run Natively in WSL (Uses Existing Redis on `6379`)
+## 3. Option B — Run Natively (Uses Existing Redis on `6379`)
 
 ```bash
-cd /home/aakri/projects/LLM_Gateway/LLM_Inference_Gateway
-source /home/aakri/projects/LLM_Gateway/.venv/bin/activate
+python3.15 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+
 export REDIS_URL='redis://127.0.0.1:6379/0'
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 

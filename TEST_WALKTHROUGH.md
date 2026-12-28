@@ -2,19 +2,19 @@
 
 This guide covers running every test layer in the LLM Inference Gateway—unit/HTTP tests, isolated Redis integration tests, and synthetic `k6` load tests—plus watching **live Prometheus and Grafana dashboards** while tests run.
 
-All commands assume Ubuntu/WSL Bash starting from the repository root (`LLM_Inference_Gateway/`).
+All commands assume Bash starting from the repository root (`LLM_Inference_Gateway/`).
 
 ---
 
-## 1. Activate the Python Environment
+## 1. Set Up & Activate the Python Environment
 
 ```bash
-cd /home/aakri/projects/LLM_Gateway/LLM_Inference_Gateway
-source /home/aakri/projects/LLM_Gateway/.venv/bin/activate
+python3.15 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
 python --version   # Expected: Python 3.15.x
 ```
-
-If you are setting up a fresh checkout, create `.venv` inside the repo and install dependencies from `requirements.txt` (see [README.md](README.md)).
 
 ---
 
