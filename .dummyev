@@ -1,0 +1,67 @@
+# Dummy environment file (PLACEHOLDERS ONLY — never commit real secrets).
+# Copy to .env for local runs (`.env` is gitignored) or source/export values manually.
+
+# --- Gateway authentication (required: set GATEWAY_API_KEY or GATEWAY_API_KEYS) ---
+GATEWAY_API_KEY=replace-with-random-dev-key
+GATEWAY_DEFAULT_HIGH_PRIORITY=false
+
+# Optional multi-caller JSON map (takes precedence over GATEWAY_API_KEY when non-empty).
+# Generate random keys with: python -c "import secrets; print(secrets.token_urlsafe(32))"
+GATEWAY_API_KEYS=
+# Example:
+# GATEWAY_API_KEYS='{"caller_a":{"api_key":"replace-key-a","allow_high_priority":true},"caller_b":{"api_key":"replace-key-b","allow_high_priority":false}}'
+
+# --- Redis (native WSL dev default; Compose overrides REDIS_URL to redis://redis:6379/0) ---
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_KEY_PREFIX=llm_gw:dev
+
+# --- Isolated Redis for integration tests ONLY (never point at dev port 6379) ---
+TEST_REDIS_URL=redis://127.0.0.1:6380/0
+
+# --- Admission, queueing, workers, and reply limits ---
+BUCKET_CAPACITY=10
+BUCKET_REFILL_PER_SEC=2.0
+MAX_PENDING_JOBS=128
+WORKER_COUNT=4
+MAX_REPLY_WAITERS=132
+REPLY_TTL_S=30
+QUEUE_TTL_S=60
+SHUTDOWN_GRACE_S=5.0
+
+# --- Routing, retries, and circuit breakers ---
+MAX_ATTEMPTS=2
+PER_ATTEMPT_TIMEOUT_S=2.0
+REPLY_RESERVE_S=0.02
+MIN_RETRY_BUDGET_S=0.1
+RETRY_JITTER_MAX_S=0.1
+BREAKER_FAILURE_THRESHOLD=5
+BREAKER_COOLDOWN_S=30.0
+
+# --- Built-in mock providers (used by default) ---
+MOCK_A_DELAY_MS=0
+MOCK_B_DELAY_MS=0
+MOCK_A_REPLY=Synthetic response from mock_a.
+MOCK_B_REPLY=Synthetic response from mock_b.
+
+# --- Docker Compose / Grafana (required only for docker compose up) ---
+GF_SECURITY_ADMIN_PASSWORD=replace-with-strong-grafana-password
+
+# --- k6 load script (used by load/chat_load.js) ---
+TARGET_URL=http://127.0.0.1:8000/v1/chat
+RATE=10
+WARMUP_DURATION=15s
+MEASURE_DURATION=60s
+GATEWAY_API_KEYS_CSV=replace-key-1,replace-key-2,replace-key-3
+
+# --- Optional: Real LLM provider adapter placeholders ---
+# Not read by the gateway yet until you register a real HTTP adapter in app/providers/.
+# See INFERENCE_WALKTHROUGH.md for how to wire these into create_app().
+# OPENAI_API_KEY=replace-with-openai-key
+# OPENAI_BASE_URL=https://api.openai.com/v1
+# OPENAI_MODEL=gpt-4o-mini
+# ANTHROPIC_API_KEY=replace-with-anthropic-key
+# ANTHROPIC_MODEL=claude-3-5-sonnet-latest
+# GEMINI_API_KEY=replace-with-gemini-key
+# GEMINI_MODEL=gemini-2.5-flash
+# OLLAMA_BASE_URL=http://127.0.0.1:11434
+# OLLAMA_MODEL=llama3.2

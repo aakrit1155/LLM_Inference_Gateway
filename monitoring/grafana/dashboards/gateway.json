@@ -1,0 +1,88 @@
+{
+  "uid": "llm-gateway",
+  "title": "LLM Inference Gateway",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Gateway scrape status",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        { "expr": "up{job=\"gateway\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Chat requests/s by HTTP status class",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 16, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (status_class) (rate(gateway_requests_total[2m]))",
+          "legendFormat": "{{status_class}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "p95 chat latency in seconds",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket[2m])))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Pending jobs",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        { "expr": "gateway_queue_depth", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Provider calls/s",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (provider, outcome) (rate(gateway_provider_attempts_total[2m]))",
+          "legendFormat": "{{provider}} {{outcome}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Breaker state by provider",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "gateway-prometheus" },
+      "targets": [
+        {
+          "expr": "gateway_breaker_state",
+          "legendFormat": "{{provider}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

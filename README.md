@@ -1,76 +1,88 @@
 # LLM Inference Gateway
 
-A Python service for routing chat requests across model providers under a single deadline.
+A Python service for routing non-streaming chat requests across model providers under a single deadline, with per-caller rate limiting, priority queueing, circuit breakers, and Prometheus/Grafana observability.
 
-**Status — In development.** This README describes the intended v1 release. The commands and responses are examples of the planned interface. Benchmark results are pending.
+**Status — Milestones 1–6 implemented.** Unit, HTTP, isolated Redis integration, and Docker Compose/Grafana checks have run. A pre-fix `k6` baseline sweep ran and uncovered two bugs that have now been fixed; a post-fix `k6` rerun is pending.
 
-[Architecture](#architecture) · [Local setup](#local-setup) · [API](#api) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Roadmap](#roadmap)
+[Walkthroughs](#walkthroughs) · [Architecture](#architecture) · [Local setup](#local-setup) · [Docker Compose & Grafana](#docker-compose--grafana) · [API](#api) · [Using real LLMs](#using-real-llm-calls) · [Test & benchmark results](#test--benchmark-results) · [Roadmap](#roadmap)
 
-## Why build a gateway?
+---
 
-Suppose a chat application gives an answer five seconds to arrive. A request spends 800 ms in a queue, then the primary provider takes two seconds to time out. The fallback has at most 2.2 seconds left, including the time needed to return the answer. Giving it a fresh five-second timeout would break the promise the application made to the user.
+## Walkthroughs
 
-This project is an exploration of how to keep that promise when several applications share the same inference capacity. The gateway will handle admission, queueing, retries and provider selection behind one HTTP endpoint. Clients will supply messages and a time budget. The response will identify which provider answered, how many calls were made and where the time went.
+- **[INFERENCE_WALKTHROUGH.md](INFERENCE_WALKTHROUGH.md)** — Start the gateway (Compose or native WSL), configure env vars, send `POST /v1/chat` requests, view live Prometheus/Grafana dashboards, and wire a real LLM provider adapter.
+- **[TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md)** — Run unit/HTTP tests, isolated Redis integration tests (`redis-test` on port `6380`), and `k6` load sweeps while watching live Prometheus/Grafana dashboards.
+- **[.dummyev](.dummyev)** — Complete placeholder env file listing every variable used by the gateway, Compose, integration tests, `k6`, and optional real LLM providers.
 
-The first release will use two configurable mock providers. They will make slow responses, rate limits and outages reproducible on a laptop without a GPU or a paid inference account.
+---
+
+## What It Uses
+
+| Layer | Technology |
+|---|---|
+| Language & Runtime | Python **3.15** (project-local `.venv` via `uv` or `pip`) |
+| HTTP & Validation | FastAPI `0.170.1`, Starlette, Pydantic `2.14.4`, Uvicorn `0.58.0` (single process) |
+| Queue, Quota & Replies | Redis **7** (`redis==8.2.1` async client) with atomic Lua scripts and dedicated pools |
+| Observability | `prometheus-client==0.27.0`, Prometheus `v3.2.1`, Grafana `11.5.2` |
+| Testing & Load | `pytest==9.2.0`, `pytest-asyncio==1.5.0`, `httpx==0.29.0`, `k6` `v2.4.0` |
+| Containers & CI | Docker / Docker Compose (optional stack), GitHub Actions (`.github/workflows/ci.yml`) |
+
+---
+
+## Why Build a Gateway?
+
+Suppose a chat application gives an answer five seconds to arrive. A request spends 800 ms in a queue, then the primary provider takes two seconds to time out. The fallback has at most 2.2 seconds left—including returning the reply. Giving it a fresh five-second timeout breaks the caller's deadline.
+
+This gateway centralizes admission control, priority queueing, retry budgets, circuit breaking, and provider failover behind one HTTP endpoint (`POST /v1/chat`). Out of the box it uses two configurable mock providers (`mock_a`, `mock_b`) so reliability and overload behavior can be tested reproducibly without paid inference APIs.
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Client[Chat application] --> API[FastAPI]
-    API --> Auth[Validate key and request]
-    Auth --> Admission[Redis admission script]
-    Admission -->|Accepted| Queue[Priority queue]
-    Admission -->|Rejected| API
-    Queue --> Workers[Async workers]
-    Workers --> Router[Router and circuit breakers]
-    Router --> A[Mock provider A]
-    Router --> B[Mock provider B]
-    A --> Result[Normalized result]
+    Client[Chat application] --> API["FastAPI (app/api.py)"]
+    API --> Auth["Auth & validation (app/config.py, app/schemas.py)"]
+    Auth --> Waiters["ReplyWaiterLimiter (default 132)"]
+    Waiters --> Admission["Redis Lua admission (app/admission.py)"]
+    Admission -->|Admitted| Queue["Priority sorted set (app/queue.py)"]
+    Admission -->|429 / 503| API
+    Queue --> Workers["Supervised async workers (app/worker.py)"]
+    Workers --> Router["Router & breakers (app/router.py, app/breaker.py)"]
+    Router --> A["Provider A (mock_a)"]
+    Router --> B["Provider B (mock_b)"]
+    A --> Result[Normalized reply]
     B --> Result
-    Result --> Reply[Redis reply list]
+    Result --> Reply["Atomic Redis reply list (RPUSH + EXPIRE)"]
     Reply --> API
     API --> Client
 ```
 
-The API and workers will run in one Python process. Redis will hold caller quotas, pending jobs and short-lived replies. The application will keep each provider's circuit breaker in process memory.
-
-### How a request will travel through the gateway
-
-1. **Validate.** FastAPI will assign a request ID, check the gateway key and validate the request. The deadline will start at ingress.
-2. **Admit.** A Redis script will check the caller's token balance and the queue's capacity before charging one token and inserting the job. A full queue will leave the balance unchanged.
-3. **Schedule.** A worker will claim the highest-priority waiting job. Jobs in the same priority class will run in admission order. A high-priority arrival cannot interrupt an inference call already in progress.
-4. **Route.** The router will choose an available provider and cap the attempt by the time remaining. Expired jobs will be discarded before inference.
-5. **Recover.** A transient failure may trigger one more call. The second call will use the same deadline, even when the provider changes.
-6. **Reply.** The worker will publish a normalized result to a request-specific Redis list. The HTTP handler will check the deadline again before responding.
-
-### Design choices
+### Design Choices
 
 | Choice | Reason | Tradeoff |
 |---|---|---|
-| Token bucket per API key | Accommodates short bursts while controlling sustained demand | A short prompt and a long prompt consume the same quota |
-| Redis sorted set | Supports priority and deterministic ordering across concurrent admissions | Sustained high-priority traffic can starve lower tiers |
-| Fixed async worker pool | Bounds simultaneous provider calls | Requests will queue as demand rises |
-| One retry budget | Bounds the number of upstream calls across all providers | Some temporary failures will reach the caller |
-| Short-lived Redis replies | Gives each waiting handler a distinct return path | Blocking waits need dedicated connection capacity |
+| Token bucket per API key | Allows bounded bursts (`10`) and steady refill (`2/s`) | Short and long prompts consume the same quota |
+| Redis sorted set + Lua | Atomic quota check, capacity check, and FIFO sequence assignment | Adds a Redis network dependency (fails closed with `503`) |
+| Strict priority (`high`/`normal`/`low`) | Easy to verify with sequence tie-breaking | Sustained high-priority traffic can starve lower tiers |
+| Dedicated Redis connection pools | Prevents blocking `BZPOPMIN`/`BLPOP` pops from starving short commands | Bounded pool size must be configured explicitly |
+| Single retry budget (`2` attempts max) | Bounds latency and duplicate upstream cost | Some transient failures surface to callers |
+| Generation-guarded circuit breakers | Prevents stale completions from flipping breaker state | Local to one API process in v1 |
 
-[DESIGN.md](DESIGN.md) covers the Redis invariants, timing rules, failure cases and acceptance criteria.
+See [DESIGN.md](DESIGN.md) for the full contract, invariants, and failure matrix.
 
-## Local setup
+---
 
-The intended development environment is Ubuntu in WSL, with VS Code connected to the Linux workspace and Redis running in Docker. Run the examples from the repository root in a WSL Bash terminal. The first HTTP milestone will work with a deterministic mock alone. The complete workflow below assumes the Redis-backed release is in place.
+## Local Setup (Native WSL)
 
-### 1. Check the environment
+Run from the repository root (`LLM_Inference_Gateway/`):
 
 ```bash
 python3.15 --version
 docker ps --format 'table {{.Names}}\t{{.Ports}}\t{{.Status}}'
 ```
 
-Use the host port published by the existing Redis container. For example, a mapping of `127.0.0.1:6380->6379/tcp` means the application in WSL should connect to port `6380`. A Docker service name will only resolve inside the corresponding container network.
-
-### 2. Create the Python environment
+Create and activate a virtual environment (if you don't already have one):
 
 ```bash
 python3.15 -m venv .venv
@@ -79,86 +91,78 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-The project will use Python 3.15 and pip. Dependency versions will be pinned after a clean installation and test run on that interpreter.
-
-### 3. Configure the local service
-
-The examples below assume `REDIS_URL` and a single development credential named `GATEWAY_API_KEY`. The final configuration names will be documented in `.env.example`. Use a disposable key for local testing.
+Export required local env vars (see [.dummyev](.dummyev) for all optional settings):
 
 ```bash
 export REDIS_URL='redis://127.0.0.1:6379/0'
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 ```
 
-Adjust the Redis address to match the published port. Keep the key in the current shell. Use synthetic messages and keep local credentials out of Git, logs and screenshots.
-
-### 4. Start the gateway
-
-The planned entry point is an application factory. Start one process on loopback.
+Start one Uvicorn process on loopback:
 
 ```bash
-python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 &
-GATEWAY_PID=$!
+python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-This runs Uvicorn in the background so the remaining examples can use the same shell and key. Wait for startup to finish before running the checks. When finished with the examples, stop the background process with `kill "$GATEWAY_PID"`.
+---
+
+## Docker Compose & Grafana
+
+The optional Compose stack starts `redis`, `gateway`, `prometheus`, and `grafana` on loopback-only host ports (`8000`, `9090`, `3000`) while keeping Redis internal and leaving your existing dev Redis untouched.
+
+Stop any native Uvicorn on port `8000` first, then run:
 
 ```bash
-curl -i http://127.0.0.1:8000/health/live
-curl -i http://127.0.0.1:8000/health/ready
-```
+export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+read -rsp 'Grafana admin password: ' GF_SECURITY_ADMIN_PASSWORD && echo && export GF_SECURITY_ADMIN_PASSWORD
 
-Liveness will indicate that the process can respond. Readiness will also require Redis connectivity and an available worker pool. Neither check will call a model.
-
-## Docker Compose
-
-Use this alternative to local setup steps 2–4 once the Compose files are implemented. Keep the existing Docker Redis running. The Compose stack will use its own internal Redis without publishing port 6379. Run only one gateway on host port 8000.
-
-From the repository root in WSL, check that ports 8000, 9090 and 3000 are available. Generate a temporary gateway key and enter a separate Grafana admin password. Keep the same shell open for the commands below.
-
-```bash
-docker compose version
-export GATEWAY_API_KEY="$(python3.15 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-read -rsp 'Grafana admin password: ' GF_SECURITY_ADMIN_PASSWORD
-echo
-export GF_SECURITY_ADMIN_PASSWORD
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
 
-Wait for the services to start, then check each endpoint.
+Optional overrides passed only to `gateway` (for load tests or live dashboard demos):
+
+```bash
+# Optional multi-caller JSON + mock latency overrides
+MOCK_A_DELAY_MS=200 MOCK_B_DELAY_MS=200 docker compose up -d --build
+```
+
+Verify readiness:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health/ready
-curl -fsS http://127.0.0.1:8000/metrics | head -n 15
 curl -fsS http://127.0.0.1:9090/-/ready
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 
-Follow [Grafana setup](#grafana-setup) to verify the dashboard. For startup failures, inspect the affected service locally.
+Open the live dashboards:
+- **Prometheus Targets:** `http://127.0.0.1:9090/targets` (`gateway` job → **UP**)
+- **Grafana:** `http://127.0.0.1:3000` (`admin` + `GF_SECURITY_ADMIN_PASSWORD`) → **Dashboards → Gateway → LLM Inference Gateway** (15m window, 10s refresh)
 
-```bash
-docker compose logs --tail=50 gateway prometheus grafana
-```
+> **Troubleshooting CloudFront `EOF` during image pull:** If `docker pull prom/prometheus:v3.2.1` drops mid-download, pull from Quay and re-tag:
+> ```bash
+> docker pull quay.io/prometheus/prometheus:v3.2.1
+> docker tag quay.io/prometheus/prometheus:v3.2.1 prom/prometheus:v3.2.1
+> ```
 
-When finished, remove this stack's containers and network while retaining named volumes.
+Tear down cleanly while preserving named volumes:
 
 ```bash
 docker compose down
 unset GF_SECURITY_ADMIN_PASSWORD GATEWAY_API_KEY
 ```
 
+---
+
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/chat` | Submit one non-streaming chat request with a gateway key |
-| GET | `/health/live` | Check process health |
-| GET | `/health/ready` | Check whether the service can accept work |
-| GET | `/metrics` | Expose Prometheus metrics to local operators |
-
-### Send a request
+| `POST` | `/v1/chat` | Non-streaming chat completion (`Authorization: Bearer <key>`) |
+| `GET` | `/health/live` | Process liveness (never touches Redis or providers) |
+| `GET` | `/health/ready` | Readiness (checks worker pool + Redis `PING`) |
+| `GET` | `/metrics` | Prometheus metrics (bounded labels; excludes probes/scrapes) |
 
 ```bash
 curl -i --max-time 7 http://127.0.0.1:8000/v1/chat \
@@ -171,197 +175,78 @@ curl -i --max-time 7 http://127.0.0.1:8000/v1/chat \
   }'
 ```
 
-The seven-second client timeout leaves room to receive a gateway error after the five-second application deadline.
+Key input constraints:
+- Body capped at **64 KiB** (including chunked uploads) with a 15 s body-read timeout.
+- `messages`: 1–32 entries, roles `system`/`user`/`assistant`, nonblank text; unknown fields rejected (`extra="forbid"`, `strict=True`).
+- Validation errors return a static `422 invalid_request` envelope and **never echo input or extra field names**.
+- `priority`: `low`, `normal` (default), or `high` (requires `allow_high_priority: true`).
+- `timeout_ms`: integer `100..15000` (default `5000`).
 
-| Field | Required | Accepted values |
-|---|---|---|
-| `messages` | Yes | 1–32 messages with nonblank text and a role of `system`, `user` or `assistant` |
-| `priority` | No | `low`, `normal` (default) or `high`. High priority requires permission. |
-| `timeout_ms` | No | Integer from 100 to 15,000. Default 5,000. |
+Error codes: `401 unauthorized`, `403 priority_forbidden`, `413 payload_too_large`, `415 invalid_request`, `422 invalid_request`, `429 rate_limited` (with `Retry-After`), `502 upstream_error`, `503 queue_full` / `gateway_busy` / `redis_unavailable` / `providers_unavailable`, `504 deadline_exceeded` / `upstream_timeout`.
 
-The entire body will be limited to 64 KiB. Unknown fields will be rejected. Provider endpoints and credentials will remain under server control.
+---
 
-### Example success
+## Using Real LLM Calls
 
-The following response illustrates a primary timeout followed by a successful fallback. All values are illustrative.
+The gateway defaults to `mock_a` and `mock_b` so local development requires no external accounts or spend. To route real LLM requests:
 
-```json
-{
-  "request_id": "req_example_01",
-  "content": "Check-in begins at 3 PM.",
-  "provider": "mock_b",
-  "attempts": 2,
-  "queue_ms": 800,
-  "provider_ms": 2300,
-  "total_ms": 3120
-}
-```
+1. Implement the `ChatProvider` protocol in `app/providers/` (no FastAPI imports, no client-side retry loops, shared `httpx.AsyncClient` owned by the app lifespan, map errors to `app/providers/base.py` classes).
+2. Export your gateway credentials and upstream provider environment variables (see [.dummyev](.dummyev) for placeholders):
+   ```bash
+   export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+   export REDIS_URL='redis://127.0.0.1:6379/0'
+   export OPENAI_API_KEY='replace-with-provider-key'
+   export OPENAI_BASE_URL='https://api.openai.com/v1'
+   export OPENAI_MODEL='gpt-4o-mini'
+   ```
+3. Wire your adapter instances into `create_app(providers=[primary, fallback])`—no changes to `POST /v1/chat` callers or schemas are needed.
 
-Here the primary consumed 2,000 ms and the fallback took 300 ms. The remaining 820 ms includes 800 ms in the queue and 20 ms elsewhere in the gateway. The provider field identifies the adapter that produced the answer. The timing includes both attempts.
+Full adapter example and checklist: **[INFERENCE_WALKTHROUGH.md](INFERENCE_WALKTHROUGH.md#6-using-actual-llm-calls-real-provider-adapter)**.
 
-### Example failure
+---
 
-```json
-{
-  "request_id": "req_example_02",
-  "error": {
-    "code": "queue_full",
-    "message": "The gateway is at capacity."
-  }
-}
-```
+## Test & Benchmark Results
 
-The gateway will return the request ID in the `X-Request-ID` header so a caller can correlate an error with a sanitized log entry.
+For step-by-step instructions (including live Grafana monitoring during `k6` runs), see **[TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md)**.
 
-| HTTP | Error code | How the caller should respond |
-|---|---|---|
-| 401 | `unauthorized` | Check the gateway key |
-| 403 | `priority_forbidden` | Use an allowed priority |
-| 413 / 422 | `payload_too_large` / `invalid_request` | Correct the request before resubmitting |
-| 429 | `rate_limited` | Respect the `Retry-After` header in seconds |
-| 502 | `upstream_error` | Investigate the provider contract or rejected input |
-| 503 | `queue_full`, `gateway_busy`, `redis_unavailable`, `providers_unavailable` | Back off and retry only if the caller's budget permits |
-| 504 | `deadline_exceeded`, `upstream_timeout` | Treat upstream completion as uncertain. Repeating a request can duplicate work. |
+### Automated Tests
+- **Unit & HTTP suite** (`python -m pytest -q`): **44 passed, 5 skipped, 0 failed** (1.22s, 0 warnings).
+- **Isolated Redis integration suite** (`TEST_REDIS_URL=redis://127.0.0.1:6380/0 python -m pytest -v tests/integration`): **5/5 passed** in `0.38s` against `redis:7.4.2-alpine` (after replacing the non-blocking command pool with a bounded `BlockingConnectionPool`).
+- **Docker Compose smoke check**: `redis` healthy → `gateway` `/health/ready` `{"status":"ready"}` → `prometheus` ready → `grafana` `11.5.2` healthy → clean `docker compose down`.
 
-## Reliability and limits
+### `k6` Healthy Load Sweep — Pre-Fix Baseline (Commit `8e30aec`)
+Environment: Python `3.15.3`, WSL2 kernel `6.18.58.1`, 6 vCPUs, 7.8 GiB RAM, 4 workers, `MOCK_A_DELAY_MS=200`, `MOCK_B_DELAY_MS=200`, 15 caller keys, `k6 v2.4.0`, `15s` warm-up + `60s` measured per run.
 
-### Initial settings
+| Offered Rate | Reqs/run | 200 OK (3 runs) | Failed (3 runs) | Dropped | OK p95 | All p95 | Overhead med / p95 | Primary Failure Mode |
+|---:|---:|---|---|---:|---:|---:|---|---|
+| 5/s | 377 | 344 / 346 / 351 | 33 / 31 / 26 | 0 | 204.2–204.4 ms | **5002 ms** | 2 / 3 ms | `504 deadline_exceeded` |
+| 10/s | 752 | 591 / 510 / 645 | 161 / 242 / 107 | 0 | 203.8–204.0 ms | 203.7–204.1 ms | 1–2 / 2–3 ms | `429 rate_limited` + rare `504` |
+| 15/s | 1126–1127 | 487 / 494 / 494 | 639 / 633 / 633 | 0 | 203.6–203.8 ms | 203.4–203.6 ms | 1–2 / 2 ms | `429 rate_limited` |
+| 20/s | 1501–1502 | 493 / 493 / 493 | 1008 / 1009 / 1008 | 0 | 205.8–206.3 ms | 204.8–205.4 ms | 2 / 5 ms | `429 rate_limited` |
+| 25/s | 1877 | 494 / 494 / 493 | 1383 / 1383 / 1384 | 0 | 285.7–285.8 ms | 245.2–245.3 ms | 2 / 84 ms | `429 rate_limited` (+1 `504`) |
 
-These are starting values for experiments. They are subject to tuning after measurements.
+### Real Bugs Caught & Fixed From the Baseline
+1. **`BZPOPMIN` premature cancellation race (`app/queue.py`, `app/worker.py`):** Workers called `claim_next_job(timeout_s=0.5)` which wrapped Redis `BZPOPMIN(timeout=1)` inside a shorter `asyncio.timeout(0.5)`, silently dropping jobs when Redis popped right at `0.5s` (causing `5002 ms` `504`s at `5 req/s`). Fixed by passing `timeout_s=1.0` and letting Redis own the `BZPOPMIN` timeout.
+2. **Per-VU key rotation in `load/chat_load.js`:** `keys[__ITER % keys.length]` synchronized all `preAllocatedVUs` onto one key at a time, triggering `429` bursts and capping `15–25 req/s` at `493–494` OKs. Fixed by rotating with `exec.scenario.iterationInTest % keys.length` and adding explicit `status_200`/`429`/`503`/`504`/`other` counters.
+3. **Pool deprecation warning (`app/queue.py`):** Removed deprecated `auto_close_connection_pool` and closed `_cmd_pool` explicitly in `close()`.
 
-| Setting | Proposed value |
-|---|---:|
-| Per-key burst capacity | 10 requests |
-| Per-key refill rate | 2 requests/s |
-| Maximum pending jobs | 128 |
-| Async workers | 4 |
-| Maximum waiting HTTP handlers for replies | 132 |
-| Maximum provider calls per request | 2 |
-| Maximum time per attempt | 2,000 ms |
-| Reply time reserve | 20 ms |
-| Minimum inference budget for a second attempt | 100 ms |
-| Breaker threshold | 5 consecutive qualifying failures |
-| Breaker cooldown | 30 s |
-| Reply expiry | 30 s |
+**Pending:** Re-run the `k6` sweep (see [TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md#5-run-synthetic-k6-load-tests-with-live-prometheus--grafana)) to record post-fix sustainable throughput.
 
-### When a provider fails
-
-The router will prefer A and use B when A is unavailable. Connection failures, timeouts, upstream throttling and 5xx errors can trigger another attempt. If the same provider must be retried, the router will add jitter and respect a longer provider retry delay when it fits. Ordinary 4xx errors and malformed success responses will end the request.
-
-Each provider will have its own circuit breaker. Connection failures, timeouts and 5xx responses will count toward opening it. Upstream throttling will be handled separately. After the cooldown, one request will probe the provider while concurrent requests continue to skip it.
-
-### What can still go wrong?
-
-- **A worker exits after claiming a job.** The supervisor will replace the worker. The claimed job can be lost, leaving its caller to time out.
-- **Redis becomes unavailable.** The gateway will stop admitting work. Bypassing Redis could violate quotas and capacity limits.
-- **A caller disconnects.** Cleanup will remove pending work where possible. An upstream request already in flight may still finish and incur a charge.
-- **The API process restarts.** Open connections will be lost. The new process will use a fresh queue namespace. Caller quotas will survive if Redis remains available.
-
-The design assumes one API process. Durable job recovery, cross-process breaker coordination, streaming and side-effecting tool calls are outside v1.
-
-## Testing
-
-The test suite will separate deterministic policy checks from behavior that depends on Redis or HTTP. After the test harness is implemented, the intended commands are:
-
-```bash
-source .venv/bin/activate
-python -m pytest -q tests/unit
-python -m pytest -q tests/integration
-python -m pytest -q
-```
-
-Integration tests will require a dedicated test Redis instance and a unique key prefix per run. They must never fall back to the development database or flush a shared instance. A skipped integration suite leaves the Redis guarantees unverified.
-
-| Scenario | Expected evidence |
-|---|---|
-| Invalid input or key | Zero provider calls |
-| 100 simultaneous admissions with a frozen refill clock | Exactly 10 accepted for one full bucket, with capacity available |
-| High-priority arrival behind waiting normal jobs | High priority is claimed next once the busy worker becomes free |
-| Same-priority arrivals | Claim order matches the sequence assigned at admission |
-| Queue at capacity | Rejection leaves the caller's token balance unchanged |
-| Request expires while queued | No inference starts |
-| Provider returns a permanent input error | Exactly one upstream call |
-| Several requests arrive after breaker cooldown | Exactly one half-open probe |
-| Worker exits after claiming work | Replacement starts and the lost claim is never silently replayed |
-
-## Observability
-
-Prometheus will collect request outcomes, queue depth, wait time by priority, worker activity, provider attempts, retries, fallbacks and breaker state. A Grafana dashboard will bring these signals together.
-
-| Symptom | First comparison |
-|---|---|
-| Client latency rises | Compare queue wait with provider duration |
-| HTTP success stays high while costs may be rising | Compare upstream attempts with successful requests and fallback volume |
-| Low-priority jobs time out | Compare wait-time distributions across priority classes |
-| Providers appear healthy but new work is rejected | Check Redis readiness, queue depth and reply waiter capacity |
-
-Request IDs belong in logs. Metric labels will use bounded values such as priority, adapter and outcome. Prompts, completions, credentials and raw provider bodies will stay out of logs and metrics.
-
-### Grafana setup
-
-1. Open [Prometheus targets](http://127.0.0.1:9090/targets). Confirm that the `gateway` job shows **UP** within two scrape intervals.
-2. Open [Grafana](http://127.0.0.1:3000). Sign in as `admin` using the password supplied on first startup. Reuse that password when restarting with the same Grafana volume.
-3. Open **Explore**, select **Prometheus** and run `up{job="gateway"}`. Expect a value of `1`.
-4. Open **Dashboards → Gateway → LLM Inference Gateway**. Select **Last 15 minutes** and a **10s** refresh interval.
-5. Run [Send a request](#send-a-request) several times in the configured WSL shell. Allow at least two more scrapes. Check request rate, p95 latency and provider attempts.
-
-| Symptom | Check |
-|---|---|
-| Target is down | Verify the scrape target is `gateway:8000`, path `/metrics`, and the gateway listens on the container network. |
-| Data source is unreachable | Verify Grafana uses `http://prometheus:9090` on the Compose network. |
-| Dashboard is missing | Check the dashboard provider path, JSON mount and Grafana provisioning logs. |
-| Rate panels are empty | Check the time range and scrape history. Send more requests and inspect `gateway_requests_total` in Explore. |
-
-## Benchmarks
-
-**No performance results have been recorded yet.** The experiments below will measure the gateway with synthetic providers. They will not establish the quality, throughput or cost of a real language model.
-
-### 1. Healthy traffic
-
-Set each mock to a fixed 200 ms delay with no injected failures. Four workers give an idealized ceiling of about 20 calls per second before gateway overhead. This calculation helps select test rates.
-
-Use k6 to offer 5, 10, 15, 20 and 25 requests/s. Warm up for 15 seconds, measure for 60 seconds and repeat each rate three times. Spread requests across enough authorized keys to avoid accidental throttling. Record any dropped load-generator iterations.
-
-Report the highest offered rate at which **every run** has fewer than 1% non-2xx responses and no dropped iterations. Report successful responses per second separately from offered load.
-
-### 2. Provider failure and recovery
-
-Inject a seeded 30% failure rate into A at a fixed load below saturation. Repeat with fallback disabled and enabled, keeping the two-attempt limit unchanged. Compare successful responses per offered request, attempts per request and p95 latency. Run a separate continuous outage to exercise breaker opening and recovery.
-
-### 3. Saturation
-
-Stall a mock provider until the queue fills. Check that pending depth stays bounded, rejected arrivals retain their tokens and expired requests never begin inference. Record how long the queue takes to drain after the provider recovers.
-
-### Reporting the results
-
-For each successful request, compute `total_ms - provider_ms` before calculating p50, p95 and p99 overhead. This includes queueing and retry delays. Subtracting two separately calculated percentiles would give a different statistic.
-
-| Measurement | Result |
-|---|---|
-| Highest sustainable offered rate | Pending |
-| Successful responses/s at that rate | Pending |
-| p95 client latency and gateway overhead | Pending |
-| Success rate with fallback disabled vs. enabled | Pending |
-| Average attempts per request in both runs | Pending |
-| Queue drain time after recovery | Pending |
-
-Each report will include the commit, hardware, WSL resource limits, software versions, workload configuration, random seed, commands and raw summaries.
+---
 
 ## Roadmap
 
-| Milestone | Completion criterion |
-|---|---|
-| 1. HTTP baseline | Valid chat request reaches a deterministic mock. Invalid input never reaches it. |
-| 2. Authentication | Key checks, priority permissions and sanitized errors pass HTTP tests. |
-| 3. Redis admission | Concurrent quota, capacity and ordering tests pass against isolated Redis. |
-| 4. Workers and replies | Deadline, cancellation, priority and shutdown tests pass. |
-| 5. Provider resilience | Retry limits, failover and breaker recovery are reproducible with scripted failures. |
-| 6. Operational checks | A clean checkout can run CI tests, expose metrics and reproduce the benchmark report. |
+| Milestone | Status | Summary |
+|---|---|---|
+| 1. HTTP baseline | Implemented | Valid chat request reaches mock; invalid input never reaches it or echoes |
+| 2. Authentication | Implemented | Constant-time keys, priority permissions, sanitized `401`/`403` |
+| 3. Redis admission | Implemented | Atomic Lua quota/capacity/FIFO tests passing on isolated Redis `6380` |
+| 4. Workers & replies | Implemented | Deadlines, cancellation cleanup, waiter bounds, `BZPOPMIN` race fixed |
+| 5. Provider resilience | Implemented | Failover, 2-attempt cap, jitter/`Retry-After`, generation-guarded breakers |
+| 6. Operational checks | Implemented (rerun pending) | Health probes, Prometheus/Grafana Compose stack, CI, `k6` script & docs |
 
-### Beyond v1
+---
 
-A later evaluation phase will compare real providers on a fixed set of labeled tasks. The main question is whether routing simpler requests to a cheaper model can lower cost per successful task while keeping task completion within two percentage points of the strongest single-model baseline. That experiment will require versioned prompts, traceable model configurations and an explicit spending limit.
+## Development Notes
 
-## Development notes
-
-Read [DESIGN.md](DESIGN.md) for the behavior each change must preserve and [AGENTS.md](AGENTS.md) for the development workflow. Keep provider-specific request formats inside adapters. A new adapter should pass the same contract tests without changing the public chat schema.
+Read [DESIGN.md](DESIGN.md) for reliability guarantees and [AGENTS.md](AGENTS.md) for workflow rules. Keep provider-specific formats inside `app/providers/` and never log prompts, completions, API keys, or Redis credentials.
