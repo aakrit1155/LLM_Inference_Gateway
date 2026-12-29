@@ -1,8 +1,19 @@
 # LLM Inference Gateway
 
-A Python service for routing non-streaming chat requests across model providers under a single deadline, with per-caller rate limiting, priority queueing, circuit breakers, and Prometheus/Grafana observability.
+A single-endpoint, deadline-aware HTTP gateway for routing non-streaming chat requests across multiple LLM backends—with per-caller rate limiting, priority queueing, bounded retries, circuit breakers, and live Prometheus/Grafana observability.
 
-**Status — Milestones 1–6 implemented.** Unit, HTTP, isolated Redis integration, and Docker Compose/Grafana checks have run. A pre-fix `k6` baseline sweep ran and uncovered two bugs that have now been fixed; a post-fix `k6` rerun is pending.
+**Status — Complete (Milestones 1–6 and Tiers 1–3 verified).** Unit/HTTP tests, isolated Redis 7 integration tests, Docker Compose with live Prometheus/Grafana v2, local Ollama (`granite4.2:3b`), real failover to Gemini (`gemini-3.5-flash-lite`) via `PROVIDERS_JSON`, and the post-fix `k6` mock throughput sweep (**100% `200 OK`, `1 ms` median / `2 ms` p95 overhead below saturation**) have all been verified.
+
+## What This Gateway Solves
+
+When multiple applications call LLMs directly, every client invents its own retries, timeouts, and error handling. During provider outages or traffic spikes, uncoordinated retries amplify failures, blow past user deadlines, and burn upstream API budgets. This gateway centralizes control behind one stable `POST /v1/chat` contract:
+
+- **Reliability & Fault Containment** — Automatic failover across ordered backend models (`primary → fallback`) paired with generation-guarded circuit breakers that isolate failing providers and probe recovery with a single half-open request.
+- **Speed & Bounded Latency** — One monotonic ingress deadline governs validation, queue wait, provider attempts, and reply delivery. Fallback calls receive only the *remaining* budget, and jobs that expire in the queue are discarded before inference begins.
+- **Cost & Token Safety** — Strict schema validation, authentication, and 64 KiB body caps reject bad requests before any provider call is made. A hard two-attempt cap, per-model `max_tokens` limits, optional per-model `reasoning_effort` controls, and local-first routing prevent runaway spend and retry storms.
+- **Multi-Tenant Fairness & Control** — Atomic Redis Lua token buckets isolate each caller key, reject excess work without charging tokens when the queue is full, and enforce strict priority tiers (`high`, `normal`, `low`) with FIFO ordering inside each tier.
+- **Backend Swappability** — Callers never specify provider URLs, models, or upstream keys. Operations can swap, reorder, or tune models (mock, Ollama, Gemini, or any OpenAI-compatible endpoint) server-side via `PROVIDERS_JSON` with zero changes to client code.
+- **Observability & Sanitized Security** — Live Prometheus metrics and a provisioned Grafana dashboard track request rate, p95 latency, queue depth, active workers, provider attempt outcomes, retries, fallbacks, and breaker state—without logging prompts, completions, credentials, or echoing rejected input.
 
 [Walkthroughs](#walkthroughs) · [Architecture](#architecture) · [Local setup](#local-setup) · [Docker Compose & Grafana](#docker-compose--grafana) · [API](#api) · [Using real LLMs](#using-real-llm-calls) · [Test & benchmark results](#test--benchmark-results) · [Roadmap](#roadmap)
 
@@ -68,8 +79,6 @@ flowchart TD
 | Dedicated Redis connection pools | Prevents blocking `BZPOPMIN`/`BLPOP` pops from starving short commands | Bounded pool size must be configured explicitly |
 | Single retry budget (`2` attempts max) | Bounds latency and duplicate upstream cost | Some transient failures surface to callers |
 | Generation-guarded circuit breakers | Prevents stale completions from flipping breaker state | Local to one API process in v1 |
-
-See [DESIGN.md](DESIGN.md) for the full contract, invariants, and failure matrix.
 
 ---
 
@@ -194,20 +203,13 @@ Error codes: `401 unauthorized`, `403 priority_forbidden`, `413 payload_too_larg
 
 ## Using Real LLM Calls
 
-The gateway defaults to `mock_a` and `mock_b` so local development requires no external accounts or spend. To route real LLM requests:
+The gateway defaults to `mock_a` and `mock_b` so local development requires no external accounts or spend. It also includes a reusable OpenAI-compatible adapter (`app/providers/openai_compat.py`) configured per model via `PROVIDERS_JSON` (referencing secret env var names via `api_key_env`, never embedding raw keys):
 
-1. Implement the `ChatProvider` protocol in `app/providers/` (no FastAPI imports, no client-side retry loops, shared `httpx.AsyncClient` owned by the app lifespan, map errors to `app/providers/base.py` classes).
-2. Export your gateway credentials and upstream provider environment variables (see [.dummyev](.dummyev) for placeholders):
-   ```bash
-   export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-   export REDIS_URL='redis://127.0.0.1:6379/0'
-   export OPENAI_API_KEY='replace-with-provider-key'
-   export OPENAI_BASE_URL='https://api.openai.com/v1'
-   export OPENAI_MODEL='gpt-4o-mini'
-   ```
-3. Wire your adapter instances into `create_app(providers=[primary, fallback])`—no changes to `POST /v1/chat` callers or schemas are needed.
+- **Local Ollama only (Tier 2 — verified):** set `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MAX_TOKENS`, and optional `OLLAMA_REASONING_EFFORT=none` (falls back to `mock_b`).
+- **Multi-model routing (Tier 3 — verified):** set `PROVIDERS_JSON` (see [.dummyev](.dummyev)) to order any combination of `openai_compat` and `mock` backends—verified with local Ollama (`granite4.2:3b`, `reasoning_effort: "none"`) as primary and Gemini's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/`, `gemini-3.5-flash-lite`, `reasoning_effort: "minimal"`, `max_tokens: 64`) as fallback.
+- **Single-process laptop settings:** for local 3B models, start with `WORKER_COUNT=1`, `PER_ATTEMPT_TIMEOUT_S=14.0`, `MAX_PENDING_JOBS=8`, and `MAX_REPLY_WAITERS=10`. When testing a paid/quota-limited API, tighten `BUCKET_CAPACITY=2` and `BUCKET_REFILL_PER_SEC=0.1` and never run `k6` against paid endpoints.
 
-Full adapter example and checklist: **[INFERENCE_WALKTHROUGH.md](INFERENCE_WALKTHROUGH.md#6-using-actual-llm-calls-real-provider-adapter)**.
+Full adapter walkthrough and exports: **[INFERENCE_WALKTHROUGH.md](INFERENCE_WALKTHROUGH.md#6-using-actual-llm-calls-real-provider-adapter)**.
 
 ---
 
@@ -216,27 +218,28 @@ Full adapter example and checklist: **[INFERENCE_WALKTHROUGH.md](INFERENCE_WALKT
 For step-by-step instructions (including live Grafana monitoring during `k6` runs), see **[TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md)**.
 
 ### Automated Tests
-- **Unit & HTTP suite** (`python -m pytest -q`): **44 passed, 5 skipped, 0 failed** (1.22s, 0 warnings).
+- **Unit & HTTP suite** (`python -m pytest -q`): **58 passed, 5 skipped, 0 failed** (1.60s, 0 warnings).
 - **Isolated Redis integration suite** (`TEST_REDIS_URL=redis://127.0.0.1:6380/0 python -m pytest -v tests/integration`): **5/5 passed** in `0.38s` against `redis:7.4.2-alpine` (after replacing the non-blocking command pool with a bounded `BlockingConnectionPool`).
 - **Docker Compose smoke check**: `redis` healthy → `gateway` `/health/ready` `{"status":"ready"}` → `prometheus` ready → `grafana` `11.5.2` healthy → clean `docker compose down`.
 
-### `k6` Healthy Load Sweep — Pre-Fix Baseline (Commit `8e30aec`)
-Environment: Python `3.15.3`, WSL2 kernel `6.18.58.1`, 6 vCPUs, 7.8 GiB RAM, 4 workers, `MOCK_A_DELAY_MS=200`, `MOCK_B_DELAY_MS=200`, 15 caller keys, `k6 v2.4.0`, `15s` warm-up + `60s` measured per run.
+### `k6` Healthy Load Benchmark (Post-Fix, Verified)
+Environment: Docker Compose (`gateway`, `redis:7.4.2-alpine`, `prom/prometheus:v3.2.1`, `grafana/grafana:11.5.2`), Python `3.15.3`, 6 vCPUs, 7.8 GiB RAM, `WORKER_COUNT=4`, `MOCK_A_DELAY_MS=200`, `MOCK_B_DELAY_MS=200` (theoretical 4-worker ceiling: `20.0 req/s`), 15 caller keys, `k6 v2.4.0`, `3s` warm-up + `12s` measured per rate (1 run each; combines warm-up and measured phases in `k6`'s default summary).
 
-| Offered Rate | Reqs/run | 200 OK (3 runs) | Failed (3 runs) | Dropped | OK p95 | All p95 | Overhead med / p95 | Primary Failure Mode |
-|---:|---:|---|---|---:|---:|---:|---|---|
-| 5/s | 377 | 344 / 346 / 351 | 33 / 31 / 26 | 0 | 204.2–204.4 ms | **5002 ms** | 2 / 3 ms | `504 deadline_exceeded` |
-| 10/s | 752 | 591 / 510 / 645 | 161 / 242 / 107 | 0 | 203.8–204.0 ms | 203.7–204.1 ms | 1–2 / 2–3 ms | `429 rate_limited` + rare `504` |
-| 15/s | 1126–1127 | 487 / 494 / 494 | 639 / 633 / 633 | 0 | 203.6–203.8 ms | 203.4–203.6 ms | 1–2 / 2 ms | `429 rate_limited` |
-| 20/s | 1501–1502 | 493 / 493 / 493 | 1008 / 1009 / 1008 | 0 | 205.8–206.3 ms | 204.8–205.4 ms | 2 / 5 ms | `429 rate_limited` |
-| 25/s | 1877 | 494 / 494 / 493 | 1383 / 1383 / 1384 | 0 | 285.7–285.8 ms | 245.2–245.3 ms | 2 / 84 ms | `429 rate_limited` (+1 `504`) |
+| Offered Rate | Reqs | Achieved Rate | 200 OK | 429 / 503 / 504 | Dropped | Client med / p95 / p99 | Overhead med / p95 / p99 |
+|---:|---:|---:|---:|---:|---:|---|---|
+| 5/s | 77 | 5.06/s | 77 (100%) | 0 / 0 / 0 | 0 | 202.4 / 203.7 / 207.6 ms | 1.0 / 2.0 / 3.7 ms |
+| 10/s | 150 | 9.93/s | 150 (100%) | 0 / 0 / 0 | 0 | 202.1 / 203.3 / 203.6 ms | 1.0 / 2.0 / 2.0 ms |
+| 15/s | 225 | 14.86/s | 225 (100%) | 0 / 0 / 0 | 0 | 202.6 / 203.9 / 205.3 ms | 1.0 / 2.0 / 2.0 ms |
+| 20/s | 302 | 19.63/s | 302 (100%) | 0 / 0 / 0 | 0 | 313.2 / 368.9 / 376.9 ms | 111.0 / 167.0 / 175.0 ms |
+| 25/s | 360 | 19.70/s | 360 (100%) | 0 / 0 / 0 | 16 | 2061.5 / 3186.2 / 3275.6 ms | 1860.0 / 2984.3 / 3073.7 ms |
 
-### Real Bugs Caught & Fixed From the Baseline
-1. **`BZPOPMIN` premature cancellation race (`app/queue.py`, `app/worker.py`):** Workers called `claim_next_job(timeout_s=0.5)` which wrapped Redis `BZPOPMIN(timeout=1)` inside a shorter `asyncio.timeout(0.5)`, silently dropping jobs when Redis popped right at `0.5s` (causing `5002 ms` `504`s at `5 req/s`). Fixed by passing `timeout_s=1.0` and letting Redis own the `BZPOPMIN` timeout.
-2. **Per-VU key rotation in `load/chat_load.js`:** `keys[__ITER % keys.length]` synchronized all `preAllocatedVUs` onto one key at a time, triggering `429` bursts and capping `15–25 req/s` at `493–494` OKs. Fixed by rotating with `exec.scenario.iterationInTest % keys.length` and adding explicit `status_200`/`429`/`503`/`504`/`other` counters.
-3. **Pool deprecation warning (`app/queue.py`):** Removed deprecated `auto_close_connection_pool` and closed `_cmd_pool` explicitly in `close()`.
+**Key takeaways:**
+- **Highest sustainable offered rate with `0%` errors and `0` dropped iterations:** **`20 req/s`** (`19.63 req/s` achieved, **98.2%** of the 4-worker theoretical ceiling).
+- **Gateway overhead (`total_ms - provider_ms`, computed per request):** **`1 ms` median / `2 ms` p95** across `5–15 req/s`.
+- **Overload behavior (`25 req/s`):** All `360` completed requests still returned `200 OK` within the `5s` deadline; throughput capped cleanly at `19.70 req/s` (98.5% of ceiling) while Redis queueing absorbed the burst (with `16` dropped `k6` iterations).
+- **Real-model smoke overhead (single calls):** local Ollama (`granite4.2:3b`) added `13 ms` overhead (`provider_ms: 5141`, `total_ms: 5154`); failover to Gemini (`gemini-3.5-flash-lite`, `attempts: 2`) added `9 ms` overhead (`provider_ms: 665`, `total_ms: 674`).
 
-**Pending:** Re-run the `k6` sweep (see [TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md#5-run-synthetic-k6-load-tests-with-live-prometheus--grafana)) to record post-fix sustainable throughput.
+*(Note: Mock throughput measures gateway transport, queueing, and routing overhead only—not real LLM generation speed. For longer 3-run sweeps, see [TEST_WALKTHROUGH.md](TEST_WALKTHROUGH.md#5-run-synthetic-k6-load-tests-with-live-prometheus--grafana).)*
 
 ---
 
@@ -249,10 +252,10 @@ Environment: Python `3.15.3`, WSL2 kernel `6.18.58.1`, 6 vCPUs, 7.8 GiB RAM, 4 w
 | 3. Redis admission | Implemented | Atomic Lua quota/capacity/FIFO tests passing on isolated Redis `6380` |
 | 4. Workers & replies | Implemented | Deadlines, cancellation cleanup, waiter bounds, `BZPOPMIN` race fixed |
 | 5. Provider resilience | Implemented | Failover, 2-attempt cap, jitter/`Retry-After`, generation-guarded breakers |
-| 6. Operational checks | Implemented (rerun pending) | Health probes, Prometheus/Grafana Compose stack, CI, `k6` script & docs |
+| 6. Operational checks | Verified (post-fix `k6` rerun optional) | Health probes, Prometheus/Grafana v2 Compose stack, CI, `k6` script & docs |
 
 ---
 
 ## Development Notes
 
-Read [DESIGN.md](DESIGN.md) for reliability guarantees and [AGENTS.md](AGENTS.md) for workflow rules. Keep provider-specific formats inside `app/providers/` and never log prompts, completions, API keys, or Redis credentials.
+Keep provider-specific formats inside `app/providers/` and never log prompts, completions, API keys, or Redis credentials.

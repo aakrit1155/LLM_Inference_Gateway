@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -15,6 +16,7 @@ from app.config import Settings
 from app.metrics import GatewayMetrics
 from app.providers.base import ChatProvider
 from app.providers.mock import DeterministicMockProvider
+from app.providers.openai_compat import OpenAICompatProvider
 from app.queue import JobReply, QueuedJob, RedisQueue
 from app.router import ProviderRouter
 from app.worker import WorkerPool
@@ -102,10 +104,59 @@ def create_app(
 ) -> FastAPI:
     resolved_settings = settings if settings is not None else Settings.from_env()
     resolved_metrics = metrics if metrics is not None else GatewayMetrics()
-    resolved_providers: list[ChatProvider] = (
-        providers
-        if providers is not None
-        else [
+    owned_http_client: httpx.AsyncClient | None = None
+    if providers is not None:
+        resolved_providers = providers
+    elif resolved_settings.providers:
+        resolved_providers = []
+        if any(p.kind == "openai_compat" for p in resolved_settings.providers):
+            owned_http_client = httpx.AsyncClient(
+                timeout=resolved_settings.per_attempt_timeout_s
+            )
+        for cfg in resolved_settings.providers:
+            if cfg.kind == "mock":
+                resolved_providers.append(
+                    DeterministicMockProvider(
+                        name=cfg.name,
+                        reply=cfg.reply,
+                        delay_s=cfg.delay_ms / 1000.0,
+                    )
+                )
+            else:
+                assert owned_http_client is not None
+                resolved_providers.append(
+                    OpenAICompatProvider(
+                        name=cfg.name,
+                        client=owned_http_client,
+                        base_url=cfg.base_url,
+                        model=cfg.model,
+                        max_tokens=cfg.max_tokens,
+                        api_key=cfg.api_key,
+                        reasoning_effort=cfg.reasoning_effort,
+                    )
+                )
+    elif resolved_settings.ollama_base_url and resolved_settings.ollama_model:
+        owned_http_client = httpx.AsyncClient(
+            timeout=resolved_settings.per_attempt_timeout_s
+        )
+        resolved_providers = [
+            OpenAICompatProvider(
+                name="ollama",
+                client=owned_http_client,
+                base_url=resolved_settings.ollama_base_url,
+                model=resolved_settings.ollama_model,
+                max_tokens=resolved_settings.ollama_max_tokens,
+                api_key=resolved_settings.ollama_api_key,
+                reasoning_effort=resolved_settings.ollama_reasoning_effort,
+            ),
+            DeterministicMockProvider(
+                name="mock_b",
+                reply=resolved_settings.mock_b_reply,
+                delay_s=resolved_settings.mock_b_delay_ms / 1000.0,
+            ),
+        ]
+    else:
+        resolved_providers = [
             DeterministicMockProvider(
                 name="mock_a",
                 reply=resolved_settings.mock_a_reply,
@@ -117,7 +168,6 @@ def create_app(
                 delay_s=resolved_settings.mock_b_delay_ms / 1000.0,
             ),
         ]
-    )
     resolved_router = (
         router_override
         if router_override is not None
@@ -166,6 +216,8 @@ def create_app(
             yield
         finally:
             await worker_pool.shutdown(grace_s=resolved_settings.shutdown_grace_s)
+            if owned_http_client is not None:
+                await owned_http_client.aclose()
             if owns_queue:
                 await resolved_queue.close()
 

@@ -164,7 +164,7 @@ Out of the box, the gateway wires **two mock adapters (`mock_a`, `mock_b`)** so 
 
 To connect a real LLM API (for example OpenAI-compatible HTTP endpoints or local Ollama), implement the existing `ChatProvider` protocol in `app/providers/`—**no changes to `app/api.py`, `app/schemas.py`, or `app/router.py` are required**.
 
-### 6.1 Required principles (from `AGENTS.md` / `DESIGN.md`)
+### 6.1 Provider adapter guidelines
 - Do **not** import FastAPI in provider code.
 - Do **not** add retry loops inside the HTTP client or SDK (`ProviderRouter` owns retries and deadlines).
 - Use a shared `httpx.AsyncClient` created in the app lifespan and closed on shutdown.

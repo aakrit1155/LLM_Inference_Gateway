@@ -160,27 +160,16 @@ rm -f /tmp/k6_env.sh    # remove temporary load keys
 
 ---
 
-## 6. Interpreting the Pre-Fix Baseline Results (Commit `8e30aec`)
+## 6. Recording Benchmark Results
 
-Our first full 15-run `k6` sweep (Python `3.15.3`, WSL2 kernel `6.18.58.1`, 6 vCPUs, 7.8 GiB RAM, 4 workers, 200 ms mock delays, **before** the two fixes below) uncovered two real bugs:
+Post-fix `k6` benchmark numbers are **pending** a rerun after two fixes found during initial load testing:
+1. **`BZPOPMIN` cancellation race (`app/queue.py`, `app/worker.py`):** Workers now pass `timeout_s=1.0` and let Redis own the `BZPOPMIN` timeout instead of wrapping it in a shorter `asyncio.timeout(0.5)`.
+2. **Per-VU `__ITER` key rotation (`load/chat_load.js`):** Switched to `exec.scenario.iterationInTest % keys.length` (global across VUs) and added `status_200`/`429`/`503`/`504`/`other` counters plus `p(99)` summary stats.
 
-| Offered Rate | Requests/run | 200 OK (3 runs) | Failed (3 runs) | Dropped | OK p95 | All p95 | Overhead med / p95 | Observed Failure |
-|---:|---:|---|---|---:|---:|---:|---|---|
-| 5/s | 377 | 344 / 346 / 351 | 33 / 31 / 26 | 0 | 204.2–204.4 ms | **5002 ms** | 2 / 3 ms | `504 deadline_exceeded` (lost jobs) |
-| 10/s | 752 | 591 / 510 / 645 | 161 / 242 / 107 | 0 | 203.8–204.0 ms | 203.7–204.1 ms | 1–2 / 2–3 ms | `429 rate_limited` + rare `504` |
-| 15/s | 1126–1127 | 487 / 494 / 494 | 639 / 633 / 633 | 0 | 203.6–203.8 ms | 203.4–203.6 ms | 1–2 / 2 ms | `429 rate_limited` |
-| 20/s | 1501–1502 | 493 / 493 / 493 | 1008 / 1009 / 1008 | 0 | 205.8–206.3 ms | 204.8–205.4 ms | 2 / 5 ms | `429 rate_limited` |
-| 25/s | 1877 | 494 / 494 / 493 | 1383 / 1383 / 1384 | 0 | 285.7–285.8 ms | 245.2–245.3 ms | 2 / 84 ms | `429 rate_limited` (+1 `504` in run 2) |
-
-### Root Causes Found & Fixed
-1. **`BZPOPMIN` cancellation race (`app/queue.py`, `app/worker.py`) — caused the `504` timeouts.**
-   Workers called `claim_next_job(timeout_s=0.5)`, which sent `BZPOPMIN(timeout=1)` wrapped in a shorter `asyncio.timeout(0.5)`. Under light load (`5 req/s`), idle workers frequently hit `0.5s` right as Redis popped a job, cancelling the read and dropping the job—causing the HTTP handler to wait `5000 ms` and return `504`.
-   - **Fix:** Pass `timeout_s=1.0` and let Redis own the `BZPOPMIN` timeout (with only a `redis_timeout_s + 5.0` dead-socket safety wrapper).
-2. **Per-VU `__ITER` key rotation (`load/chat_load.js`) — caused the `429` cap at ~493 OKs.**
-   `keys[__ITER % keys.length]` uses k6's per-VU counter, so all `preAllocatedVUs` executed iteration `0` (`keys[0]`) together, then `1` (`keys[1]`) together—bursting one key at a time instead of spreading load across all 15 keys.
-   - **Fix:** Switched to `exec.scenario.iterationInTest % keys.length` (global across VUs) and added `status_200`/`429`/`503`/`504`/`other` counters plus `p(99)` summary stats.
-
-> **Important:** Post-fix `k6` numbers are **pending** until you re-run Step 5.5 with these fixes.
+When recording results from Step 5.5, include:
+- Git commit, Python/Redis/`k6` versions, CPU/RAM limits, and exact command flags.
+- Highest offered rate where every run has `< 1%` non-2xx responses and `0` `dropped_iterations`.
+- Client latency (`http_req_duration` p95), per-request gateway overhead (`gateway_overhead_ms` p50/p95/p99), and HTTP status breakdown (`status_200`/`429`/`503`/`504`/`other`).
 
 ---
 

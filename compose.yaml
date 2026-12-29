@@ -21,8 +21,22 @@ services:
       GATEWAY_API_KEYS: "${GATEWAY_API_KEYS:-}"
       MOCK_A_DELAY_MS: "${MOCK_A_DELAY_MS:-0}"
       MOCK_B_DELAY_MS: "${MOCK_B_DELAY_MS:-0}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-}"
+      OLLAMA_MAX_TOKENS: "${OLLAMA_MAX_TOKENS:-128}"
+      OLLAMA_REASONING_EFFORT: "${OLLAMA_REASONING_EFFORT:-}"
+      PROVIDERS_JSON: "${PROVIDERS_JSON:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      BUCKET_CAPACITY: "${BUCKET_CAPACITY:-10}"
+      BUCKET_REFILL_PER_SEC: "${BUCKET_REFILL_PER_SEC:-2.0}"
+      WORKER_COUNT: "${WORKER_COUNT:-4}"
+      PER_ATTEMPT_TIMEOUT_S: "${PER_ATTEMPT_TIMEOUT_S:-2.0}"
+      MAX_PENDING_JOBS: "${MAX_PENDING_JOBS:-128}"
+      MAX_REPLY_WAITERS: "${MAX_REPLY_WAITERS:-132}"
       REDIS_URL: "redis://redis:6379/0"
       REDIS_KEY_PREFIX: "llm_gw:compose"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -65,7 +79,7 @@ services:
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
-      - grafana_data:/var/lib/grafana/grafana
+      - grafana_data:/var/lib/grafana
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

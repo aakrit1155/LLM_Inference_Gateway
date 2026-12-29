@@ -53,15 +53,24 @@ WARMUP_DURATION=15s
 MEASURE_DURATION=60s
 GATEWAY_API_KEYS_CSV=replace-key-1,replace-key-2,replace-key-3
 
-# --- Optional: Real LLM provider adapter placeholders ---
-# Not read by the gateway yet until you register a real HTTP adapter in app/providers/.
-# See INFERENCE_WALKTHROUGH.md for how to wire these into create_app().
+# --- Optional: Local Ollama primary adapter (Tier 2; falls back to mock_b) ---
+# Set both OLLAMA_BASE_URL and OLLAMA_MODEL together. Defaults stay mock_a/mock_b when unset.
+# OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+# (Inside Docker Compose, use http://host.docker.internal:11434/v1)
+# OLLAMA_MODEL=replace-with-ollama-model-tag
+# OLLAMA_MAX_TOKENS=128
+# OLLAMA_REASONING_EFFORT=none
+# OLLAMA_API_KEY=
+
+# --- Optional: Per-provider / per-model config (Tier 3; takes precedence when set) ---
+# Reference secrets by env var name (`api_key_env`), never paste raw API keys into JSON.
+# PROVIDERS_JSON='[{"name":"ollama","kind":"openai_compat","base_url":"http://host.docker.internal:11434/v1","model":"replace-with-ollama-model-tag","max_tokens":128,"reasoning_effort":"none"},{"name":"gemini","kind":"openai_compat","base_url":"https://generativelanguage.googleapis.com/v1beta/openai/","model":"gemini-3.5-flash-lite","max_tokens":64,"reasoning_effort":"minimal","api_key_env":"GEMINI_API_KEY"}]'
+# GEMINI_API_KEY=replace-with-gemini-api-key
+
+# --- Optional: Hosted LLM provider placeholders ---
 # OPENAI_API_KEY=replace-with-openai-key
 # OPENAI_BASE_URL=https://api.openai.com/v1
 # OPENAI_MODEL=gpt-4o-mini
 # ANTHROPIC_API_KEY=replace-with-anthropic-key
 # ANTHROPIC_MODEL=claude-3-5-sonnet-latest
-# GEMINI_API_KEY=replace-with-gemini-key
-# GEMINI_MODEL=gemini-2.5-flash
-# OLLAMA_BASE_URL=http://127.0.0.1:11434
-# OLLAMA_MODEL=llama3.2
+# GEMINI_MODEL=gemini-3.5-flash-lite

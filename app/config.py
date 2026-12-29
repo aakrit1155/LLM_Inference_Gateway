@@ -2,10 +2,26 @@ import hmac
 import json
 import os
 from dataclasses import dataclass, field
+from typing import Literal
+
+VALID_REASONING_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high"})
 
 
 class ConfigurationError(ValueError):
     """Raised when gateway environment configuration is invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderConfig:
+    name: str
+    kind: Literal["openai_compat", "mock"]
+    base_url: str = ""
+    model: str = ""
+    max_tokens: int = 128
+    reasoning_effort: str = ""
+    api_key: str = field(default="", repr=False)
+    reply: str = "Synthetic response."
+    delay_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +55,12 @@ class Settings:
     mock_b_delay_ms: int = 0
     mock_a_reply: str = "Synthetic response from mock_a."
     mock_b_reply: str = "Synthetic response from mock_b."
+    ollama_base_url: str = ""
+    ollama_model: str = ""
+    ollama_max_tokens: int = 128
+    ollama_api_key: str = field(default="", repr=False)
+    ollama_reasoning_effort: str = ""
+    providers: tuple[ProviderConfig, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.callers:
@@ -86,6 +108,52 @@ class Settings:
             raise ConfigurationError("SHUTDOWN_GRACE_S must be >= 0.")
         if self.mock_a_delay_ms < 0 or self.mock_b_delay_ms < 0:
             raise ConfigurationError("Mock delay values must be >= 0.")
+        has_ollama_url = bool(self.ollama_base_url.strip())
+        has_ollama_model = bool(self.ollama_model.strip())
+        if has_ollama_url != has_ollama_model:
+            raise ConfigurationError(
+                "Set both OLLAMA_BASE_URL and OLLAMA_MODEL together."
+            )
+        if has_ollama_url and not self.ollama_base_url.startswith(
+            ("http://", "https://")
+        ):
+            raise ConfigurationError(
+                "OLLAMA_BASE_URL must start with http:// or https://."
+            )
+        if self.ollama_max_tokens < 1:
+            raise ConfigurationError("OLLAMA_MAX_TOKENS must be >= 1.")
+        if self.ollama_reasoning_effort not in VALID_REASONING_EFFORTS:
+            raise ConfigurationError(
+                "OLLAMA_REASONING_EFFORT must be one of none, minimal, low, medium, or high."
+            )
+        seen_provider_names: set[str] = set()
+        for provider in self.providers:
+            if not provider.name or not provider.name.strip():
+                raise ConfigurationError("Provider name must not be blank.")
+            if provider.name in seen_provider_names:
+                raise ConfigurationError("Provider names must be unique.")
+            seen_provider_names.add(provider.name)
+            if provider.kind == "openai_compat":
+                if not provider.base_url.startswith(("http://", "https://")):
+                    raise ConfigurationError(
+                        f"Provider {provider.name} base_url must start with http:// or https://."
+                    )
+                if not provider.model.strip():
+                    raise ConfigurationError(
+                        f"Provider {provider.name} requires a non-blank model."
+                    )
+                if provider.max_tokens < 1:
+                    raise ConfigurationError(
+                        f"Provider {provider.name} max_tokens must be >= 1."
+                    )
+                if provider.reasoning_effort not in VALID_REASONING_EFFORTS:
+                    raise ConfigurationError(
+                        f"Provider {provider.name} reasoning_effort is invalid."
+                    )
+            elif provider.delay_ms < 0:
+                raise ConfigurationError(
+                    f"Provider {provider.name} delay_ms must be >= 0."
+                )
 
     def authenticate(self, candidate_key: str) -> CallerConfig | None:
         """Match candidate key in constant time across all configured callers."""
@@ -131,7 +199,90 @@ class Settings:
             mock_b_delay_ms=_parse_int(env, "MOCK_B_DELAY_MS", 0),
             mock_a_reply=env.get("MOCK_A_REPLY", "Synthetic response from mock_a."),
             mock_b_reply=env.get("MOCK_B_REPLY", "Synthetic response from mock_b."),
+            ollama_base_url=env.get("OLLAMA_BASE_URL", "").strip(),
+            ollama_model=env.get("OLLAMA_MODEL", "").strip(),
+            ollama_max_tokens=_parse_int(env, "OLLAMA_MAX_TOKENS", 128),
+            ollama_api_key=env.get("OLLAMA_API_KEY", "").strip(),
+            ollama_reasoning_effort=env.get("OLLAMA_REASONING_EFFORT", "").strip().lower(),
+            providers=_load_providers(env),
         )
+
+
+def _load_providers(
+    env: dict[str, str] | os._Environ[str],
+) -> tuple[ProviderConfig, ...]:
+    raw_providers = env.get("PROVIDERS_JSON", "").strip()
+    if not raw_providers:
+        return ()
+    try:
+        parsed = json.loads(raw_providers)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError("PROVIDERS_JSON must be valid JSON.") from exc
+    if not isinstance(parsed, list) or not parsed:
+        raise ConfigurationError("PROVIDERS_JSON must be a non-empty JSON array.")
+
+    providers: list[ProviderConfig] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            raise ConfigurationError("Each entry in PROVIDERS_JSON must be an object.")
+        name = entry.get("name")
+        kind = entry.get("kind", "openai_compat")
+        if not isinstance(name, str) or kind not in {"openai_compat", "mock"}:
+            raise ConfigurationError("Invalid provider name or kind in PROVIDERS_JSON.")
+        if kind == "mock":
+            delay_ms = entry.get("delay_ms", 0)
+            reply = entry.get("reply", f"Synthetic response from {name}.")
+            if (
+                not isinstance(delay_ms, int)
+                or isinstance(delay_ms, bool)
+                or not isinstance(reply, str)
+            ):
+                raise ConfigurationError(f"Invalid mock provider config for {name}.")
+            providers.append(
+                ProviderConfig(
+                    name=name,
+                    kind="mock",
+                    reply=reply,
+                    delay_ms=delay_ms,
+                )
+            )
+            continue
+
+        base_url = entry.get("base_url")
+        model = entry.get("model")
+        max_tokens = entry.get("max_tokens", 128)
+        reasoning_effort = entry.get("reasoning_effort", "")
+        api_key_env = entry.get("api_key_env", "")
+        if (
+            not isinstance(base_url, str)
+            or not isinstance(model, str)
+            or not isinstance(max_tokens, int)
+            or isinstance(max_tokens, bool)
+            or not isinstance(reasoning_effort, str)
+            or not isinstance(api_key_env, str)
+        ):
+            raise ConfigurationError(f"Invalid provider fields for {name}.")
+
+        api_key = ""
+        if api_key_env:
+            api_key = env.get(api_key_env, "").strip()
+            if not api_key:
+                raise ConfigurationError(
+                    f"Environment variable {api_key_env} is required for provider {name}."
+                )
+
+        providers.append(
+            ProviderConfig(
+                name=name,
+                kind="openai_compat",
+                base_url=base_url.strip(),
+                model=model.strip(),
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort.strip().lower(),
+                api_key=api_key,
+            )
+        )
+    return tuple(providers)
 
 
 def _load_callers(env: dict[str, str] | os._Environ[str]) -> tuple[CallerConfig, ...]:
