@@ -4,9 +4,9 @@ This guide explains how to start the LLM Inference Gateway, configure environmen
 
 ---
 
-## 1. Environment Variables & `.dummyev`
+## 1. Environment Variables & `.env.example`
 
-See [.dummyev](.dummyev) for a complete list of every placeholder variable (no real secrets). From the repository root, copy it or export only what you need in your shell:
+See [.env.example](.env.example) for a complete list of every placeholder variable (no real secrets). From the repository root, copy it or export only what you need in your shell:
 
 ```bash
 export GATEWAY_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"

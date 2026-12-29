@@ -22,6 +22,8 @@ class ProviderConfig:
     api_key: str = field(default="", repr=False)
     reply: str = "Synthetic response."
     delay_ms: int = 0
+    failure_rate: float = 0.0
+    failure_seed: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +53,12 @@ class Settings:
     reply_ttl_s: int = 30
     queue_ttl_s: int = 60
     shutdown_grace_s: float = 5.0
+    min_claim_budget_ms: int = 300
     mock_a_delay_ms: int = 0
     mock_b_delay_ms: int = 0
+    mock_a_failure_rate: float = 0.0
+    mock_b_failure_rate: float = 0.0
+    mock_failure_seed: int | None = None
     mock_a_reply: str = "Synthetic response from mock_a."
     mock_b_reply: str = "Synthetic response from mock_b."
     ollama_base_url: str = ""
@@ -106,8 +112,14 @@ class Settings:
             raise ConfigurationError("QUEUE_TTL_S must be >= 1.")
         if self.shutdown_grace_s < 0:
             raise ConfigurationError("SHUTDOWN_GRACE_S must be >= 0.")
+        if self.min_claim_budget_ms < 0:
+            raise ConfigurationError("MIN_CLAIM_BUDGET_MS must be >= 0.")
         if self.mock_a_delay_ms < 0 or self.mock_b_delay_ms < 0:
             raise ConfigurationError("Mock delay values must be >= 0.")
+        if not 0.0 <= self.mock_a_failure_rate <= 1.0:
+            raise ConfigurationError("MOCK_A_FAILURE_RATE must be between 0.0 and 1.0.")
+        if not 0.0 <= self.mock_b_failure_rate <= 1.0:
+            raise ConfigurationError("MOCK_B_FAILURE_RATE must be between 0.0 and 1.0.")
         has_ollama_url = bool(self.ollama_base_url.strip())
         has_ollama_model = bool(self.ollama_model.strip())
         if has_ollama_url != has_ollama_model:
@@ -154,6 +166,10 @@ class Settings:
                 raise ConfigurationError(
                     f"Provider {provider.name} delay_ms must be >= 0."
                 )
+            elif not 0.0 <= provider.failure_rate <= 1.0:
+                raise ConfigurationError(
+                    f"Provider {provider.name} failure_rate must be between 0.0 and 1.0."
+                )
 
     def authenticate(self, candidate_key: str) -> CallerConfig | None:
         """Match candidate key in constant time across all configured callers."""
@@ -195,8 +211,12 @@ class Settings:
             reply_ttl_s=_parse_int(env, "REPLY_TTL_S", 30),
             queue_ttl_s=_parse_int(env, "QUEUE_TTL_S", 60),
             shutdown_grace_s=_parse_float(env, "SHUTDOWN_GRACE_S", 5.0),
+            min_claim_budget_ms=_parse_int(env, "MIN_CLAIM_BUDGET_MS", 300),
             mock_a_delay_ms=_parse_int(env, "MOCK_A_DELAY_MS", 0),
             mock_b_delay_ms=_parse_int(env, "MOCK_B_DELAY_MS", 0),
+            mock_a_failure_rate=_parse_float(env, "MOCK_A_FAILURE_RATE", 0.0),
+            mock_b_failure_rate=_parse_float(env, "MOCK_B_FAILURE_RATE", 0.0),
+            mock_failure_seed=_parse_optional_int(env, "MOCK_FAILURE_SEED"),
             mock_a_reply=env.get("MOCK_A_REPLY", "Synthetic response from mock_a."),
             mock_b_reply=env.get("MOCK_B_REPLY", "Synthetic response from mock_b."),
             ollama_base_url=env.get("OLLAMA_BASE_URL", "").strip(),
@@ -232,10 +252,18 @@ def _load_providers(
         if kind == "mock":
             delay_ms = entry.get("delay_ms", 0)
             reply = entry.get("reply", f"Synthetic response from {name}.")
+            failure_rate = entry.get("failure_rate", 0.0)
+            failure_seed = entry.get("failure_seed")
             if (
                 not isinstance(delay_ms, int)
                 or isinstance(delay_ms, bool)
                 or not isinstance(reply, str)
+                or not isinstance(failure_rate, (int, float))
+                or isinstance(failure_rate, bool)
+                or (
+                    failure_seed is not None
+                    and (not isinstance(failure_seed, int) or isinstance(failure_seed, bool))
+                )
             ):
                 raise ConfigurationError(f"Invalid mock provider config for {name}.")
             providers.append(
@@ -244,6 +272,8 @@ def _load_providers(
                     kind="mock",
                     reply=reply,
                     delay_ms=delay_ms,
+                    failure_rate=float(failure_rate),
+                    failure_seed=failure_seed,
                 )
             )
             continue
@@ -330,6 +360,18 @@ def _parse_int(env: dict[str, str] | os._Environ[str], name: str, default: int) 
     raw = env.get(name)
     if raw is None or raw == "":
         return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer.") from exc
+
+
+def _parse_optional_int(
+    env: dict[str, str] | os._Environ[str], name: str
+) -> int | None:
+    raw = env.get(name)
+    if raw is None or raw == "":
+        return None
     try:
         return int(raw)
     except ValueError as exc:

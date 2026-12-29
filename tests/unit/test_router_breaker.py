@@ -208,3 +208,68 @@ async def test_partial_budget_timeout_does_not_open_breaker() -> None:
     assert exc_info.value.status_code == 504
     assert exc_info.value.code == "upstream_timeout"
     assert router.breaker_state("mock_a") is BreakerState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_fallback_metric_counts_direct_backup_when_primary_breaker_open() -> None:
+    from app.metrics import GatewayMetrics
+
+    clock = FakeClock()
+    metrics = GatewayMetrics()
+    primary = DeterministicMockProvider(
+        name="mock_a",
+        outcomes=[ProviderServerError("down")],
+    )
+    fallback = DeterministicMockProvider(name="mock_b", reply="backup ok")
+    router = ProviderRouter(
+        [primary, fallback],
+        breaker_failure_threshold=1,
+        clock=clock,
+        metrics=metrics,
+    )
+
+    # First call fails on primary and falls back to mock_b (opens mock_a breaker).
+    first = await router.route(REQ, deadline_s=clock.now + 5.0)
+    assert first.completion.provider == "mock_b"
+    assert first.attempts == 2
+    assert router.breaker_state("mock_a") is BreakerState.OPEN
+
+    # Next 5 calls go straight to mock_b on attempt 1 and must still count as fallbacks.
+    for _ in range(5):
+        res = await router.route(REQ, deadline_s=clock.now + 5.0)
+        assert res.completion.provider == "mock_b"
+        assert res.attempts == 1
+        assert res.used_fallback is True
+
+    assert "gateway_fallbacks_total 6.0" in metrics.render_prometheus().decode()
+
+
+@pytest.mark.asyncio
+async def test_mock_provider_seeded_failure_rate_is_reproducible() -> None:
+    from app.config import ConfigurationError, Settings
+
+    p1 = DeterministicMockProvider(name="mock_a", failure_rate=0.3, failure_seed=42)
+    p2 = DeterministicMockProvider(name="mock_a", failure_rate=0.3, failure_seed=42)
+
+    async def run_seq(provider: DeterministicMockProvider) -> list[bool]:
+        results: list[bool] = []
+        for _ in range(100):
+            try:
+                await provider.complete(REQ, timeout_s=1.0)
+                results.append(True)
+            except ProviderServerError:
+                results.append(False)
+        return results
+
+    seq1 = await run_seq(p1)
+    seq2 = await run_seq(p2)
+    assert seq1 == seq2
+    failures = seq1.count(False)
+    assert 15 <= failures <= 45
+
+    with pytest.raises(ValueError):
+        DeterministicMockProvider(failure_rate=1.5)
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({"GATEWAY_API_KEY": "k", "MOCK_A_FAILURE_RATE": "1.2"})
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({"GATEWAY_API_KEY": "k", "MIN_CLAIM_BUDGET_MS": "-1"})

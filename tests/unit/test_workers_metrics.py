@@ -262,3 +262,74 @@ async def test_claim_next_job_does_not_cancel_bzpopmin_before_redis_timeout() ->
             orig_reply_pop.aclose(),
             return_exceptions=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_worker_skips_job_below_min_claim_budget() -> None:
+    queue = InMemoryTestQueue()
+    provider = DeterministicMockProvider()
+    metrics = GatewayMetrics()
+    router = ProviderRouter([provider], metrics=metrics)
+    pool = WorkerPool(
+        queue=queue,
+        router=router,
+        worker_count=1,
+        metrics=metrics,
+        min_claim_budget_ms=300,
+    )
+
+    now_ns = time.monotonic_ns()
+    # 200 ms remaining is below the 300 ms minimum claim budget.
+    await queue.admit(
+        caller_id="c1",
+        request_id="req_low_budget",
+        priority="normal",
+        messages=({"role": "user", "content": "too late"},),
+        enqueued_ns=now_ns,
+        deadline_ns=now_ns + 200_000_000,
+        remaining_s=1.0,
+    )
+    pool.start()
+    try:
+        reply = await queue.wait_for_reply("req_low_budget", timeout_s=2.0)
+        assert reply is not None
+        assert reply.ok is False
+        assert reply.status_code == 504
+        assert reply.error_code == "deadline_exceeded"
+        assert provider.call_count == 0
+        assert "gateway_expired_jobs_total 1.0" in metrics.render_prometheus().decode()
+    finally:
+        await pool.shutdown(grace_s=1.0)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_backs_off_exponentially_on_repeated_worker_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _CrashingQueue(InMemoryTestQueue):
+        def __init__(self) -> None:
+            super().__init__()
+            self.claim_calls = 0
+
+        async def claim_next_job(self, *, timeout_s: float = 1.0):  # type: ignore[override]
+            del timeout_s
+            self.claim_calls += 1
+            if self.claim_calls <= 3:
+                raise RuntimeError("redis down")
+            pool.begin_shutdown()
+            return None
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("app.worker.asyncio.sleep", fake_sleep)
+    queue = _CrashingQueue()
+    pool = WorkerPool(
+        queue=queue,
+        router=ProviderRouter([DeterministicMockProvider()]),
+        worker_count=1,
+    )
+    await pool._supervise_worker(0)  # noqa: SLF001
+    assert sleeps == [1.0, 2.0, 4.0]

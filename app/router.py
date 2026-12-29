@@ -256,7 +256,7 @@ class ProviderRouter:
                 full_cap_available = attempt_timeout_s >= self._per_attempt_timeout_s
             elif index != 0:
                 used_fallback = True
-                if self._metrics is not None and attempts > 0:
+                if self._metrics is not None:
                     self._metrics.record_fallback()
 
             attempts += 1

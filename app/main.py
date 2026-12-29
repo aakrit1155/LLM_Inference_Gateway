@@ -120,6 +120,8 @@ def create_app(
                         name=cfg.name,
                         reply=cfg.reply,
                         delay_s=cfg.delay_ms / 1000.0,
+                        failure_rate=cfg.failure_rate,
+                        failure_seed=cfg.failure_seed,
                     )
                 )
             else:
@@ -153,6 +155,12 @@ def create_app(
                 name="mock_b",
                 reply=resolved_settings.mock_b_reply,
                 delay_s=resolved_settings.mock_b_delay_ms / 1000.0,
+                failure_rate=resolved_settings.mock_b_failure_rate,
+                failure_seed=(
+                    None
+                    if resolved_settings.mock_failure_seed is None
+                    else resolved_settings.mock_failure_seed + 1
+                ),
             ),
         ]
     else:
@@ -161,11 +169,19 @@ def create_app(
                 name="mock_a",
                 reply=resolved_settings.mock_a_reply,
                 delay_s=resolved_settings.mock_a_delay_ms / 1000.0,
+                failure_rate=resolved_settings.mock_a_failure_rate,
+                failure_seed=resolved_settings.mock_failure_seed,
             ),
             DeterministicMockProvider(
                 name="mock_b",
                 reply=resolved_settings.mock_b_reply,
                 delay_s=resolved_settings.mock_b_delay_ms / 1000.0,
+                failure_rate=resolved_settings.mock_b_failure_rate,
+                failure_seed=(
+                    None
+                    if resolved_settings.mock_failure_seed is None
+                    else resolved_settings.mock_failure_seed + 1
+                ),
             ),
         ]
     resolved_router = (
@@ -204,6 +220,7 @@ def create_app(
         router=resolved_router,
         worker_count=resolved_settings.worker_count,
         metrics=resolved_metrics,
+        min_claim_budget_ms=resolved_settings.min_claim_budget_ms,
     )
     waiters = ReplyWaiterLimiter(resolved_settings.max_reply_waiters)
 
